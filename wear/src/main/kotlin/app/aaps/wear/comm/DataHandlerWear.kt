@@ -63,8 +63,11 @@ import app.aaps.wear.events.EventWearSendFailed
 import app.aaps.wear.interaction.WatchfaceConfigurationActivity
 import app.aaps.wear.interaction.actions.AcceptActivity
 import app.aaps.wear.interaction.actions.ContactingMasterActivity
+import app.aaps.wear.interaction.actions.ProfilePickerActivity
 import app.aaps.wear.interaction.actions.ProfileSwitchActivity
+import app.aaps.wear.interaction.actions.offersChoice
 import app.aaps.wear.interaction.menus.PreferenceMenuActivity
+import app.aaps.wear.interaction.utils.MenuListActivity
 import app.aaps.wear.tile.ActionsTileService
 import app.aaps.wear.tile.BgGraphTileService
 import app.aaps.wear.tile.QuickWizardTileService
@@ -74,6 +77,7 @@ import app.aaps.wear.tile.TempTargetTileService
 import app.aaps.wear.tile.UserActionTileService
 import app.aaps.wear.watchfaces.PushedFace
 import app.aaps.wear.watchfaces.WatchFacePushHelper
+import app.aaps.wear.watchfaces.utils.WatchfaceViewAdapter.Companion.SelectedWatchFace
 import com.google.android.gms.wearable.WearableListenerService
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
@@ -251,24 +255,36 @@ class DataHandlerWear(
         onEvent<EventData.AlarmStopped> { phoneAlarmWatch.clear() }
         onEvent<EventData.OpenLoopRequest> { handleOpenLoopRequest(it) }
         onEvent<EventData.OpenSettings> {
-            // The Display screen holds the settings of the code-based faces. With a built-in face
-            // installed through Watch Face Push nothing there is the wearer's, so the phone's
-            // button opens the main settings menu instead, from which every screen is reachable
-            val target =
-                if (watchFacePushHelper.isSupported() && watchFacePushHelper.selectedFace != PushedFace.CWF) PreferenceMenuActivity::class.java
-                else WatchfaceConfigurationActivity::class.java
-            context.startActivity(Intent(context, target).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+            // The phone's button. With the Custom watch face installed through Watch Face Push it
+            // opens the settings of that face: the switches for what the dial shows are there.
+            // Else it opens the main settings menu, from which every screen is reachable. A watch
+            // that runs a code-based face opens the settings of that face with a long press on it.
+            val intent =
+                if (watchFacePushHelper.isSupported() && watchFacePushHelper.selectedFace == PushedFace.CWF)
+                    Intent(context, WatchfaceConfigurationActivity::class.java)
+                        .putExtra(context.getString(R.string.key_selected_watchface), SelectedWatchFace.CUSTOM.ordinal)
+                else Intent(context, PreferenceMenuActivity::class.java)
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         onEvent<EventData.ActionProfileSwitchOpenActivity> { event ->
+            // New data for the picker that is open. The picker takes it from the bus itself. A second picker here
+            // could open on top of the confirmation of the phone.
+            if (event.use == EventData.ActionProfileSwitchSendInitialData.Use.REFRESH) return@onEvent
             phoneAnswerWait.answered()
             ContactingMasterActivity.dismiss()
-            context.startActivity(Intent(context, ProfileSwitchActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                putExtras(Bundle().also { bundle ->
-                    bundle.putInt("percentage", event.percentage)
-                    bundle.putInt("timeshift", event.timeShift)
-                })
-            })
+            // With more than one profile the wearer picks the profile first. With one profile, or with an older
+            // phone that sends no list, the dialog opens directly for the profile that runs now.
+            val intent =
+                if (event.offersChoice()) Intent(context, ProfilePickerActivity::class.java)
+                    .putExtra(ProfilePickerActivity.EXTRA_DATA, event.serialize())
+                    // A picker that a menu opened stays open after a choice, as the other pickers do
+                    .putExtra(MenuListActivity.EXTRA_OPENED_FROM_MENU, event.use == EventData.ActionProfileSwitchSendInitialData.Use.OPEN_FROM_MENU)
+                    // A picker that the wearer left with the home key stays in its own task. Without this flag
+                    // the system shows that one again and drops this intent, with its data and its mark for
+                    // "a menu opened it": a picker from the menu then stayed open for the tile too.
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                else ProfileSwitchActivity.intent(context, event.percentage, event.timeShift, profileName = null)
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         onEvent<EventData.BolusProgress> { handleBolusProgress(it) }
         onEvent<EventData.Status>(detail = { " dataset=${it.dataset} iob=${it.iobSum} cob=${it.cob}" }) {

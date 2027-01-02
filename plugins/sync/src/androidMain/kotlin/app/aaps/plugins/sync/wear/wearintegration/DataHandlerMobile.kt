@@ -52,6 +52,7 @@ import app.aaps.core.interfaces.overview.wasGivenForRun
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.profile.Profile
+import app.aaps.core.interfaces.profile.ProfileRepository
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
 import app.aaps.core.interfaces.pump.PumpInsulin
@@ -77,6 +78,10 @@ import app.aaps.core.interfaces.rx.weardata.OapsResultInfo
 import app.aaps.core.interfaces.rx.weardata.ProfileInfo
 import app.aaps.core.interfaces.rx.weardata.TargetRange
 import app.aaps.core.interfaces.rx.weardata.TempTargetInfo
+import app.aaps.core.interfaces.rx.weardata.basalsAfter
+import app.aaps.core.interfaces.rx.weardata.basalsBefore
+import app.aaps.core.interfaces.rx.weardata.tempsAfter
+import app.aaps.core.interfaces.rx.weardata.tempsBefore
 import app.aaps.core.interfaces.scenes.ActiveSceneSync
 import app.aaps.core.interfaces.alerts.EatReminder
 import app.aaps.core.interfaces.alerts.EatReminderAction
@@ -134,6 +139,7 @@ import java.util.Date
 import java.util.LinkedList
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -147,6 +153,19 @@ private const val HEALTH_EVENT_QUIET_PERIOD_MS = 500L
  * together with those settings, never on its own.
  */
 private const val WEAR_GRAPH_HOURS = 6L
+
+/**
+ * How long the profile picker of the watch counts as open after it asked for its data again. In this time the
+ * phone sends the data by itself when the profile in force changes. The pump takes a profile switch in some
+ * seconds, and a pump that is hard to reach in some minutes.
+ */
+private const val PROFILE_PICKER_OPEN_MS = 5 * 60_000L
+
+/**
+ * How far past now the basal goes out in `TreatmentData`: the prediction span of the watch's BG graph
+ * complication, tile and activity, so the basal band reaches the end of the plot. Raise it with that span.
+ */
+private const val WEAR_BASAL_FUTURE_MINUTES = 90L
 
 @SingleIn(AppScope::class)
 @Inject
@@ -197,7 +216,8 @@ class DataHandlerMobile(
     private val clientControlDispatcher: ClientControlActionDispatcher,
     private val insulinNowProvider: InsulinNowProvider,
     private val overviewDataCache: OverviewDataCache,
-    private val smbSwitch: SmbSwitch
+    private val smbSwitch: SmbSwitch,
+    private val profileRepository: ProfileRepository
 ) {
 
     // App lifetime: this is a @Singleton that subscribes in init and
@@ -308,7 +328,7 @@ class DataHandlerMobile(
         onControlEvent<EventData.RunningModeSelected> { handleRunningModeSelected(it) }
         onControlEvent<EventData.RunningModeConfirmed> { handleRunningModeConfirmed(it) }
         onEvent<EventData.ActionTddStatus> { handleTddStatus() }
-        onEvent<EventData.ActionProfileSwitchSendInitialData> { handleProfileSwitchSendInitialData() }
+        onEvent<EventData.ActionProfileSwitchSendInitialData> { handleProfileSwitchSendInitialData(it.use) }
         onControlEvent<EventData.ActionProfileSwitchPreCheck> { handleProfileSwitchPreCheck(it) }
         onControlEvent<EventData.ActionProfileSwitchConfirmed> {
             // Commit the parked profile switch through the role-transparent relay (MASTER → local applyProfileSwitch;
@@ -1102,17 +1122,76 @@ class DataHandlerMobile(
         )
     }
 
-    private suspend fun handleProfileSwitchSendInitialData() {
+    /** Until this time the profile picker of the watch counts as open, see [PROFILE_PICKER_OPEN_MS]. */
+    @Volatile private var profilePickerOpenUntil = 0L
+
+    /**
+     * A profile switch changed in the database: the requested one, or the effective one, which is written when the
+     * pump took a switch or a temporary switch ended. A profile picker that is open on the watch gets the new
+     * data, so it does not show the profile from before the switch.
+     *
+     * The picker asks for its data when the wearer comes back to it, and that is some seconds before the pump has
+     * the new profile. The requested switch counts too: an AAPSClient phone stores the effective switch a moment
+     * before the requested one, which holds the end of a temporary switch.
+     *
+     * Only a watch with the profile picker gets this message, see [handleProfileSwitchSendInitialData]. A watch
+     * from before the picker would open the profile switch dialog for it.
+     */
+    suspend fun onProfileSwitchChanged() {
+        if (dateUtil.now() < profilePickerOpenUntil) sendProfileSwitchData(EventData.ActionProfileSwitchSendInitialData.Use.REFRESH)
+    }
+
+    // internal so DataHandlerMobileWearBolusTest can drive it
+    internal suspend fun handleProfileSwitchSendInitialData(use: EventData.ActionProfileSwitchSendInitialData.Use) {
+        // The picker is open from now on: a menu opened it, or it asks for its data again. Not for OPEN: that is
+        // also what a watch from before the picker sends. A picker that a tile opened asks with REFRESH when it
+        // is new.
+        if (use != EventData.ActionProfileSwitchSendInitialData.Use.OPEN) profilePickerOpenUntil = dateUtil.now() + PROFILE_PICKER_OPEN_MS
+        sendProfileSwitchData(use)
+    }
+
+    /**
+     * True while the pump does not have the requested profile switch yet: the effective switch is then the one from
+     * before the request. [profileInfo] uses the same rule.
+     *
+     * Read from the database, not with `ProfileFunction.isProfileChangePending`. That one reads the profile cache,
+     * and the cache is cleared by another collector of the same database change as [onProfileSwitchChanged], with
+     * no order between the two. It could say "pending" for the switch that the pump took a moment ago.
+     */
+    private suspend fun profileSwitchWaitsForPump(now: Long): Boolean {
+        val inForce = persistenceLayer.getEffectiveProfileSwitchActiveAt(now) ?: return false
+        val requested = persistenceLayer.getProfileSwitchActiveAt(now) ?: return false
+        return inForce.timestamp < requested.timestamp
+    }
+
+    private suspend fun sendProfileSwitchData(use: EventData.ActionProfileSwitchSendInitialData.Use) {
+        // No new data for the open picker while a switch is on its way to the pump. What the picker shows is right
+        // until the pump has the switch, and the new data goes out then (see onProfileSwitchChanged). Data from
+        // these seconds is the profile from before the switch without its end: the wearer saw that for a moment and
+        // took it for a switch with no end.
+        if (use == EventData.ActionProfileSwitchSendInitialData.Use.REFRESH && profileSwitchWaitsForPump(dateUtil.now())) return
         val activeProfileSwitch = persistenceLayer.getEffectiveProfileSwitchActiveAt(dateUtil.now())
         if (activeProfileSwitch != null) { // read CPP values
             // The duration is the requested switch's: the EPS has none
             val duration = persistenceLayer.getProfileSwitchActiveAt(dateUtil.now())?.duration ?: 0L
-            sendToWear(EventData.ActionProfileSwitchOpenActivity(T.msecs(activeProfileSwitch.originalTimeshift).hours().toInt(), activeProfileSwitch.originalPercentage, duration.toInt()))
-        } else {
+            sendToWear(
+                EventData.ActionProfileSwitchOpenActivity(
+                    timeShift = T.msecs(activeProfileSwitch.originalTimeshift).hours().toInt(),
+                    percentage = activeProfileSwitch.originalPercentage,
+                    duration = duration.toInt(),
+                    // For the profile picker of the watch. The watch sends back the name that the wearer picked,
+                    // and the master finds the profile by that name, so a list that is old by then does no harm.
+                    profiles = profileRepository.profile.value?.getProfileList()?.map { it.toString() } ?: emptyList(),
+                    // The same data as the profile card of Loop Status, so the header of the picker shows the same
+                    profile = profileInfo(dateUtil.now(), activeSceneSync.getActiveState()?.scopedRecords),
+                    // Back to the watch: it says what the watch does with this answer
+                    use = use
+                )
+            )
+        } else if (use != EventData.ActionProfileSwitchSendInitialData.Use.REFRESH) {
+            // The picker that is open asked by itself, so the wearer gets no error for it
             sendError(rh.gs(SyncStrings.no_active_profile))
-            return
         }
-
     }
 
     // internal + suspend so DataHandlerMobileWearBolusTest can drive it; routes through the role-transparent relay.
@@ -1123,7 +1202,9 @@ class DataHandlerMobile(
         val label = rh.gs(CoreUiStrings.careportal_profileswitch)
         contacting()
         shipPrepared(
-            batchExecutor.prepare(listOf(BatchAction.ProfileSwitch(command.percentage, command.timeShift, command.duration)), Sources.Wear, label),
+            // With a name the master switches to that profile of its store, and refuses a name it does not have.
+            // Without one it changes its last switch that has no end, as for a watch without the profile picker.
+            batchExecutor.prepare(listOf(BatchAction.ProfileSwitch(command.percentage, command.timeShift, command.duration, profileName = command.profileName)), Sources.Wear, label),
             label
         ) { EventData.ActionProfileSwitchConfirmed(it) }
     }
@@ -1371,20 +1452,37 @@ class DataHandlerMobile(
      * The table holds 24 h plus the longest DIA, about 400 buckets; the watch draws at most
      * [WEAR_GRAPH_HOURS] of it. Sending all of it cost the watch a ~100 KB message, its parse, four
      * DataStore writes and a log line - every BG, all day.
+     *
+     * A point has only what the watch draws, see [buildGraphPoint].
      */
     // internal, not private, so the test can drive it without the rest of resendData.
     internal suspend fun buildGraphData(): EventData.GraphData? =
         iobCobCalculator.ads.getBucketedDataTableCopy()?.let { bucketedData ->
-            // Hoist out of the per-bucket map: getGlucoseStatusData copies the bucketed table and runs a polynomial fit on every call.
-            val glucoseStatus = glucoseStatusProvider.getGlucoseStatusData(true)
             val units = profileFunction.getUnits()
             val lowLine = profileUtil.convertToMgdl(preferences.get(UnitDoubleKey.OverviewLowMark), units)
             val highLine = profileUtil.convertToMgdl(preferences.get(UnitDoubleKey.OverviewHighMark), units)
-            val slopeArrow = (trendCalculator.getTrendArrow(iobCobCalculator.ads) ?: TrendArrow.NONE).symbol
             val graphStart = dateUtil.now() - T.hours(WEAR_GRAPH_HOURS).msecs()
             val recent = bucketedData.filter { it.timestamp >= graphStart }
-            EventData.GraphData(ArrayList(recent.map { buildSingleBg(it, glucoseStatus, units, lowLine, highLine, slopeArrow) }))
+            EventData.GraphData(ArrayList(recent.map { buildGraphPoint(it, lowLine, highLine) }))
         }
+
+    /**
+     * One point of the BG graph of the watch: the time, the value, its level and the two lines.
+     *
+     * The texts (BG, unit, arrow, deltas) and the two delta numbers stay at their defaults, and the JSON of the
+     * message then does not have them. The watch reads them only from the single BG of [getSingleBG]. Before,
+     * each of the 72 points had the texts of the newest reading, which was two thirds of the graph message.
+     * The prediction points of `sendTreatments` have no texts either.
+     */
+    private fun buildGraphPoint(glucoseValue: InMemoryGlucoseValue, lowLine: Double, highLine: Double): EventData.SingleBg =
+        EventData.SingleBg(
+            dataset = 0,
+            timeStamp = glucoseValue.timestamp,
+            sgvLevel = sgvLevel(glucoseValue.recalculated, lowLine, highLine),
+            sgv = glucoseValue.recalculated,
+            high = highLine,
+            low = lowLine
+        )
 
     // The entries used to carry the send time. Nothing on the watch reads it, but the watch only
     // writes a list and refreshes its tile when the serialized list differs from the stored one - and
@@ -1486,11 +1584,19 @@ class DataHandlerMobile(
      * switch is in force one millisecond after that, the same rule the phone's profile management
      * uses. A switch the active scene made is marked, so the watch can show the scene's icon beside it.
      *
+     * A requested switch that the pump does not have yet gives none of these: the profile in force is
+     * still the one from before it.
+     *
      * internal so DataHandlerMobileProfileInfoTest can drive it without the whole status builder.
      */
     internal suspend fun profileInfo(now: Long, sceneRecords: ActiveSceneState.ScopedRecords?): ProfileInfo? {
         val switch = persistenceLayer.getEffectiveProfileSwitchActiveAt(now) ?: return null
-        val requested = persistenceLayer.getProfileSwitchActiveAt(now)
+        // The effective switch is written when the pump has the requested one, so it is the later of the two.
+        // While the pump still works on a new request, the effective switch is the one from before it. The end,
+        // the profile that returns and the scene mark of that request are then not those of the profile that runs:
+        // the watch showed the old name with the time of the new switch for some seconds. The rule is the one of
+        // profileSwitchWaitsForPump.
+        val requested = persistenceLayer.getProfileSwitchActiveAt(now)?.takeIf { switch.timestamp >= it.timestamp }
         val end = requested?.takeIf { it.duration > 0 }?.end
         // The scene's profile switch id is a local id on both sides: the client resolves it by
         // Nightscout id. The link stored on the effective switch is not: a client gets the master's
@@ -1522,110 +1628,123 @@ class DataHandlerMobile(
     internal fun sceneSmbChange(): Boolean? =
         smbSwitch.inForce().takeIf { it.sceneName != null && it.isOn != preferences.get(BooleanKey.ApsUseSmb) }?.isOn
 
-    private suspend fun sendTreatments() {
-        val now = System.currentTimeMillis()
-        val startTimeWindow = now - (60000 * 60 * 5.5).toLong()
+    /** The basal of the watch graph: the profile's segments and the temp basals over them. */
+    internal class BasalData(val basals: ArrayList<EventData.TreatmentData.Basal>, val temps: ArrayList<EventData.TreatmentData.TempBasal>) {
+
+        /**
+         * The part up to [now], for `TreatmentData.basals` and `temps`. The code-based faces draw all of these
+         * two lists and their chart follows the data, and a watch with an older app has no cut at the chart
+         * end. So nothing in them is after [now]. A temp that still runs ends at [now] with its own rate as the
+         * rate after it: it has no riser there.
+         */
+        fun until(now: Long) = BasalData(ArrayList(basals.basalsBefore(now)), ArrayList(temps.tempsBefore(now)))
+
+        /** The part after [now], for `TreatmentData.basalsAhead` and `tempsAhead`. Only the basal band reads it. */
+        fun after(now: Long) = BasalData(ArrayList(basals.basalsAfter(now)), ArrayList(temps.tempsAfter(now)))
+    }
+
+    /**
+     * The basal for the watch graph, [WEAR_GRAPH_HOURS] back and [WEAR_BASAL_FUTURE_MINUTES] ahead of
+     * [now], walked in 1 min steps as the phone's own graph is. A short piece between two temps is then
+     * on the watch too: with 5 min steps it was lost when no step fell on it. A `Basal` is one flat piece
+     * of the profile, the profile valid at that time, so a profile switch inside the window shows. A
+     * `TempBasal` is one flat piece of a temp basal in absolute units, with the rates before and after it
+     * for the risers of the code-based faces. A temp starts and ends at its own times, not at the step
+     * that first sees the change. A temp still running at [now] goes on to its planned end, and the
+     * profile reaches the end of the window: the band on the watch then runs out under the predictions
+     * as it does on the phone. Null without a profile.
+     *
+     * After [now] the profile is the one that runs at [now], as on the phone's graph: a temporary profile
+     * switch that ends inside the window is drawn on to the end of it.
+     */
+    internal suspend fun buildBasalData(now: Long): BasalData? {
+        val from = now - T.hours(WEAR_GRAPH_HOURS).msecs()
+        val to = now + T.mins(WEAR_BASAL_FUTURE_MINUTES).msecs()
+        val step = T.mins(1).msecs()
+        // One read for the whole window; the one running at now is in it with its planned end
+        val tempBasals = processedTbrEbData.getTempBasalsIncludingConvertedExtended(from, now)
+        // The profile changes only where an effective profile switch starts. So it is read at the start of
+        // the window and at each of those times, not at each step: a read per step is a database read
+        // each time, because the times of this walk are new with every send.
+        val profileChanges = persistenceLayer.getEffectiveProfileSwitchesFromTimeToTime(from, to, true).map { it.timestamp }.filter { it > from }.sorted()
+        var nextProfileChange = 0
+        var profile = profileFunction.getProfile(from) ?: return null
         val basals = arrayListOf<EventData.TreatmentData.Basal>()
         val temps = arrayListOf<EventData.TreatmentData.TempBasal>()
-        val boluses = arrayListOf<EventData.TreatmentData.Treatment>()
-        val predictions = arrayListOf<EventData.SingleBg>()
+        var segmentStart = from
+        var segmentRate = Double.NaN
+        var temp: TB? = null
+        var tempStart = from
+        var tempBefore = 0.0
+        var tempRate = 0.0
+        var time = from
+        // The step before [time]. A change first seen at [time] came after it.
+        var previous = from
+
+        // The start of a temp first seen at this step: its own start, not the step's time. A temp that
+        // started a moment ago is first seen at now. With the step's time it would start at now, and the
+        // lists that end at now would not have it.
+        fun startOf(tb: TB) = max(tb.timestamp, previous)
+        while (time < to) {
+            while (nextProfileChange < profileChanges.size && profileChanges[nextProfileChange] <= time) {
+                profile = profileFunction.getProfile(time) ?: return null
+                nextProfileChange++
+            }
+            val profileRate = profile.getBasal(time)
+            if (segmentRate.isNaN()) segmentRate = profileRate
+            if (profileRate != segmentRate) {
+                basals.add(EventData.TreatmentData.Basal(segmentStart, time, segmentRate))
+                segmentStart = time
+                segmentRate = profileRate
+            }
+            val running = tempBasals.at(time)
+            val runningRate = running?.convertedToAbsolute(time, profile)
+            when {
+                temp == null && running == null -> Unit
+                temp != null && running == null -> {
+                    // The temp's own end, inside the step that saw it end
+                    temps.add(EventData.TreatmentData.TempBasal(tempStart, tempBefore, temp.end.coerceIn(previous, time), profileRate, tempRate))
+                    temp = null
+                }
+
+                temp == null && running != null -> {
+                    temp = running
+                    tempStart = startOf(running)
+                    tempBefore = profileRate
+                    tempRate = runningRate!!
+                }
+
+                else                            -> if (runningRate != tempRate) {
+                    // One temp follows another: the change is at the start of the new one. Or a percent
+                    // temp crosses a profile basal change: the change is at this step.
+                    val changeAt = if (running!!.timestamp != temp?.timestamp) startOf(running) else time
+                    temps.add(EventData.TreatmentData.TempBasal(tempStart, tempBefore, changeAt, runningRate!!, tempRate))
+                    temp = running
+                    tempStart = changeAt
+                    tempBefore = tempRate
+                    tempRate = runningRate
+                }
+            }
+            previous = time
+            // The walk visits now itself: the split into the lists up to now and after now is there
+            val next = time + step
+            time = if (time < now && next > now) now else next
+        }
+        if (!segmentRate.isNaN()) basals.add(EventData.TreatmentData.Basal(segmentStart, to, segmentRate))
+        if (temp != null) temps.add(EventData.TreatmentData.TempBasal(tempStart, tempBefore, to, tempRate, tempRate))
+        return BasalData(basals, temps)
+    }
+
+    private suspend fun sendTreatments() {
+        val now = System.currentTimeMillis()
+        val startTimeWindow = now - T.hours(WEAR_GRAPH_HOURS).msecs()
         if (!config.appInitialized) return
         val profile = profileFunction.getProfile() ?: return
-        // One read for the whole window; the 5 min walk below asked the database at every step (66 of
-        // them), on every resend, every BG.
-        val tempBasals = processedTbrEbData.getTempBasalsIncludingConvertedExtended(startTimeWindow, now)
-        var beginBasalSegmentTime = startTimeWindow
-        var runningTime = startTimeWindow
-        var beginBasalValue = profile.getBasal(beginBasalSegmentTime)
-        var endBasalValue = beginBasalValue
-        var tb1 = tempBasals.at(runningTime)
-        var tb2: TB?
-        var tbBefore = beginBasalValue
-        var tbAmount = beginBasalValue
-        var tbStart = runningTime
-        if (tb1 != null) {
-            val profileTB = profileFunction.getProfile(runningTime)
-            if (profileTB != null) {
-                tbAmount = tb1.convertedToAbsolute(runningTime, profileTB)
-                tbStart = runningTime
-            }
-        }
-        while (runningTime < now) {
-            val profileTB = profileFunction.getProfile(runningTime) ?: return
-            //basal rate
-            endBasalValue = profile.getBasal(runningTime)
-            if (endBasalValue != beginBasalValue) {
-                //push the segment we recently left
-                basals.add(EventData.TreatmentData.Basal(beginBasalSegmentTime, runningTime, beginBasalValue))
-
-                //begin new Basal segment
-                beginBasalSegmentTime = runningTime
-                beginBasalValue = endBasalValue
-            }
-
-            //temps
-            tb2 = tempBasals.at(runningTime)
-            when {
-                tb1 == null && tb2 == null -> {
-                    //no temp stays no temp
-                }
-
-                tb1 != null && tb2 == null -> {
-                    //temp is over -> push it
-                    temps.add(EventData.TreatmentData.TempBasal(tbStart, tbBefore, runningTime, endBasalValue, tbAmount))
-                    tb1 = null
-                }
-
-                tb1 == null && tb2 != null -> {
-                    //temp begins
-                    tb1 = tb2
-                    tbStart = runningTime
-                    tbBefore = endBasalValue
-                    tbAmount = tb1.convertedToAbsolute(runningTime, profileTB)
-                }
-
-                tb1 != null && tb2 != null -> {
-                    val currentAmount = tb2.convertedToAbsolute(runningTime, profileTB)
-                    if (currentAmount != tbAmount) {
-                        temps.add(EventData.TreatmentData.TempBasal(tbStart, tbBefore, runningTime, currentAmount, tbAmount))
-                        tbStart = runningTime
-                        tbBefore = tbAmount
-                        tbAmount = currentAmount
-                        tb1 = tb2
-                    }
-                }
-            }
-            runningTime += (5 * 60 * 1000L)
-        }
-        if (beginBasalSegmentTime != runningTime) {
-            //push the remaining segment
-            basals.add(EventData.TreatmentData.Basal(beginBasalSegmentTime, runningTime, beginBasalValue))
-        }
-        if (tb1 != null) {
-            tb2 = tempBasals.at(now) //use "now" to express current situation
-            if (tb2 == null) {
-                //express the canceled temp by painting it down one minute early
-                temps.add(EventData.TreatmentData.TempBasal(tbStart, tbBefore, now - 60 * 1000, endBasalValue, tbAmount))
-            } else {
-                //express currently running temp by painting it a bit into the future
-                val profileNow = profileFunction.getProfile(now)
-                val currentAmount = tb2.convertedToAbsolute(now, profileNow!!)
-                if (currentAmount != tbAmount) {
-                    temps.add(EventData.TreatmentData.TempBasal(tbStart, tbBefore, now, tbAmount, tbAmount))
-                    temps.add(EventData.TreatmentData.TempBasal(now, tbAmount, runningTime + 5 * 60 * 1000, currentAmount, currentAmount))
-                } else {
-                    temps.add(EventData.TreatmentData.TempBasal(tbStart, tbBefore, runningTime + 5 * 60 * 1000, tbAmount, tbAmount))
-                }
-            }
-        } else {
-            tb2 = tempBasals.at(now) //use "now" to express current situation
-            if (tb2 != null) {
-                //onset at the end
-                val profileTB = profileFunction.getProfile(runningTime)
-                val currentAmount = tb2.convertedToAbsolute(runningTime, profileTB!!)
-                temps.add(EventData.TreatmentData.TempBasal(now - 60 * 1000, endBasalValue, runningTime + 5 * 60 * 1000, currentAmount, currentAmount))
-            }
-        }
+        val basalData = buildBasalData(now) ?: return
+        val basalUntilNow = basalData.until(now)
+        val basalAhead = basalData.after(now)
+        val boluses = arrayListOf<EventData.TreatmentData.Treatment>()
+        val predictions = arrayListOf<EventData.SingleBg>()
         // A day of boluses and carbs: the last hours go to the watch, the whole day sets the size
         // cuts, the same day the phone's graphs take them from
         val dayStart = now - T.hours(Constants.GRAPH_TIME_RANGE_HOURS.toLong()).msecs()
@@ -1674,8 +1793,10 @@ class DataHandlerMobile(
         )
         sendToWear(
             EventData.TreatmentData(
-                temps, basals, boluses, predictions,
+                basalUntilNow.temps, basalUntilNow.basals, boluses, predictions,
                 targets = targets,
+                basalsAhead = basalAhead.basals,
+                tempsAhead = basalAhead.temps,
                 smbSmallBelow = smbSizeClasses?.smallBelow ?: -1.0,
                 smbLargeFrom = smbSizeClasses?.largeFrom ?: -1.0,
                 bolusSmallBelow = bolusSizeClasses?.smallBelow ?: -1.0,
@@ -1866,7 +1987,12 @@ class DataHandlerMobile(
         return deltaStringDetailed
     }
 
-    private fun getSingleBG(glucoseValue: InMemoryGlucoseValue): EventData.SingleBg {
+    /** 1 for a value above the high line, -1 for one below the low line, else 0. All in mg/dL. */
+    private fun sgvLevel(mgdl: Double, lowLine: Double, highLine: Double): Long =
+        if (mgdl > highLine) 1L else if (mgdl < lowLine) -1L else 0L
+
+    // internal, not private, so the test can drive it without the rest of resendData.
+    internal fun getSingleBG(glucoseValue: InMemoryGlucoseValue): EventData.SingleBg {
         val glucoseStatus = glucoseStatusProvider.getGlucoseStatusData(true)
         val units = profileFunction.getUnits()
         val lowLine = profileUtil.convertToMgdl(preferences.get(UnitDoubleKey.OverviewLowMark), units)
@@ -1895,7 +2021,7 @@ class DataHandlerMobile(
             deltaDetailed = glucoseStatus?.let { deltaStringDetailed(it.delta, it.delta * Constants.MGDL_TO_MMOLL, units) } ?: "--",
             avgDelta = glucoseStatus?.let { deltaString(it.shortAvgDelta, it.shortAvgDelta * Constants.MGDL_TO_MMOLL, units) } ?: "--",
             avgDeltaDetailed = glucoseStatus?.let { deltaStringDetailed(it.shortAvgDelta, it.shortAvgDelta * Constants.MGDL_TO_MMOLL, units) } ?: "--",
-            sgvLevel = if (glucoseValue.recalculated > highLine) 1L else if (glucoseValue.recalculated < lowLine) -1L else 0L,
+            sgvLevel = sgvLevel(glucoseValue.recalculated, lowLine, highLine),
             sgv = glucoseValue.recalculated,
             high = highLine,
             low = lowLine,
